@@ -56,6 +56,10 @@
                   action="{{ url_for('upload_day', run_id=run['id'], day=day['day']) }}"
                   class="upload">
               <input type="file" name="csv" accept=".csv,text/csv" required>
+              <label class="confirm">
+                <input type="checkbox" name="accept_csv_time_fractions" value="1">
+                若旧库已采记录为整秒而 CSV 补入小数秒，确认采用 CSV 时刻
+              </label>
               <button type="submit">上传全日 CSV</button>
             </form>
           {% elif day['status'] == 'complete' %}

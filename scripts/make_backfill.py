@@ -15,6 +15,14 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from archive_app.catalog import canonical_time  # noqa: E402
+
+
+def canonical_day(value: str) -> str:
+    return canonical_time(value)[:10]
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -27,8 +35,8 @@ def main() -> None:
     with open(args.catalog, encoding="utf-8") as fh:
         events = json.load(fh)["events"]
     rows = sorted(
-        (e for e in events if e["time"][:10] == day),
-        key=lambda e: (e["time"], e["id"]),
+        (e for e in events if canonical_day(e["time"]) == day),
+        key=lambda e: (canonical_time(e["time"]), str(e["id"])),
     )
     out = Path(args.out or f"seed/backfill_{day}.csv")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -36,11 +44,10 @@ def main() -> None:
         writer = csv.writer(fh, lineterminator="\n")
         writer.writerow(["event_id", "utc_time", "magnitude"])
         for event in rows:
-            stamp = dt.datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%SZ")
             writer.writerow(
                 [
                     event["id"],
-                    stamp.strftime("%Y-%m-%d %H:%M:%S"),
+                    canonical_time(event["time"]),
                     f"{event['magnitude']:g}",
                 ]
             )

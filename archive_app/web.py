@@ -28,7 +28,12 @@ from .catalog import (
     source_from_env,
 )
 from .collector import collect
-from .csv_import import CsvValidationError, parse_csv, verify_includes_collected
+from .csv_import import (
+    CsvValidationError,
+    LegacyFractionConfirmationRequired,
+    parse_csv,
+    verify_includes_collected,
+)
 
 STATUS_LABELS = {
     STATUS_PENDING: "待查询",
@@ -153,14 +158,31 @@ def create_app(
             flash("请选择 CSV 文件", "error")
             return redirect(url_for("run_detail", run_id=run_id))
 
+        accept_fractions = request.form.get("accept_csv_time_fractions") == "1"
         try:
             parsed = parse_csv(upload.read(), day)
             st.backfill_day(
                 run_id,
                 day,
                 parsed.events,
-                verify=lambda existing: verify_includes_collected(parsed, existing),
+                verify=lambda existing: verify_includes_collected(
+                    parsed,
+                    existing,
+                    accept_csv_time_fractions=accept_fractions,
+                ),
             )
+        except LegacyFractionConfirmationRequired as exc:
+            flash(
+                "该日已采记录来自旧库的整秒时刻，补档文件为其补入了小数秒。"
+                "请核对下列记录后勾选“采用 CSV 时刻”并重新上传；"
+                "未确认前不会改动原事件与进度。"
+                + "；".join(
+                    f"{event_id}（已存 {old}，CSV 为 {new}）"
+                    for event_id, old, new in exc.changes
+                ),
+                "warn",
+            )
+            return redirect(url_for("run_detail", run_id=run_id))
         except CsvValidationError as exc:
             flash("补档文件校验失败，进度保持不变：" + "；".join(exc.errors), "error")
             return redirect(url_for("run_detail", run_id=run_id))

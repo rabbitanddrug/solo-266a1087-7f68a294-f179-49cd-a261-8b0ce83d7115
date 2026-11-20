@@ -7,7 +7,7 @@ import io
 import math
 from dataclasses import dataclass
 
-from .catalog import Event, canonical_time
+from .catalog import Event, canonical_time, utc_datetime
 
 
 ID_NAMES = {"event_id", "eventid", "id", "编号", "事件编号"}
@@ -19,6 +19,27 @@ class CsvValidationError(ValueError):
     def __init__(self, errors: list[str]):
         super().__init__("; ".join(errors))
         self.errors = errors
+
+
+class LegacyFractionConfirmationRequired(CsvValidationError):
+    """A backfill would give previously collected whole-second rows a fraction.
+
+    The rows predate sub-second storage, so the operator must explicitly
+    confirm on the page that the CSV times should be adopted.
+    """
+
+    def __init__(self, changes: list[tuple[str, str, str]]):
+        self.changes = changes
+        details = "；".join(
+            f"{event_id}（已存 {old}，CSV 为 {new}）"
+            for event_id, old, new in changes
+        )
+        super().__init__(
+            [
+                "补档文件为旧库记录补入了小数秒，须在网页勾选确认采用 CSV 时刻后重新上传："
+                + details
+            ]
+        )
 
 
 @dataclass
@@ -57,6 +78,10 @@ def _looks_like_header(row: list[str]) -> bool:
     except ValueError:
         return True
     return False
+
+
+def _sort_key(event: Event):
+    return (utc_datetime(event.utc_time), event.event_id)
 
 
 def parse_csv(data: bytes, day: str) -> ParsedCsv:
@@ -124,20 +149,48 @@ def parse_csv(data: bytes, day: str) -> ParsedCsv:
 
     if errors:
         raise CsvValidationError(errors)
+    events.sort(key=_sort_key)
     return ParsedCsv(events=events)
 
 
-def verify_includes_collected(parsed: ParsedCsv, existing: list[Event]) -> None:
-    """Every already-collected record must appear verbatim in the upload."""
+def verify_includes_collected(
+    parsed: ParsedCsv,
+    existing: list[Event],
+    accept_csv_time_fractions: bool = False,
+) -> None:
+    """Every already-collected record must appear in the upload.
+
+    Identification is by event ID, and magnitudes must match.  Times are
+    compared as real instants, so equivalent spellings of the same moment
+    (``+08:00`` vs ``Z``, ``.1`` vs ``.100``) are accepted.
+
+    For rows collected by the old whole-second-only build (``legacy``) an
+    upstream instant of ``.000000`` matches a stored whole second: that is
+    the "new record written as a whole second" case.  If the CSV supplies a
+    genuine fraction for a legacy row it may only be adopted when the operator
+    explicitly confirmed it (``accept_csv_time_fractions``); otherwise a
+    :class:`LegacyFractionConfirmationRequired` is raised so the page can ask.
+    """
     by_id = {event.event_id: event for event in parsed.events}
     missing: list[str] = []
     changed: list[str] = []
+    confirm: list[tuple[str, str, str]] = []
     for old in existing:
         new = by_id.get(old.event_id)
         if new is None:
             missing.append(old.event_id)
-        elif new.utc_time != old.utc_time or not _same_magnitude(new.magnitude, old.magnitude):
+            continue
+        if not _same_magnitude(new.magnitude, old.magnitude):
             changed.append(old.event_id)
+            continue
+        if _same_instant(new.utc_time, old.utc_time):
+            continue
+        if old.legacy and _same_second(new.utc_time, old.utc_time):
+            if accept_csv_time_fractions:
+                continue
+            confirm.append((old.event_id, old.utc_time, new.utc_time))
+            continue
+        changed.append(old.event_id)
     errors: list[str] = []
     if missing:
         errors.append("已采记录未原样列入: " + ", ".join(sorted(missing)))
@@ -145,6 +198,18 @@ def verify_includes_collected(parsed: ParsedCsv, existing: list[Event]) -> None:
         errors.append("已采记录内容被修改: " + ", ".join(sorted(changed)))
     if errors:
         raise CsvValidationError(errors)
+    if confirm:
+        raise LegacyFractionConfirmationRequired(sorted(confirm))
+
+
+def _same_instant(a: str, b: str) -> bool:
+    return utc_datetime(a) == utc_datetime(b)
+
+
+def _same_second(a: str, b: str) -> bool:
+    return utc_datetime(a).replace(microsecond=0) == utc_datetime(b).replace(
+        microsecond=0
+    )
 
 
 def _same_magnitude(a: float, b: float) -> bool:

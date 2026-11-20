@@ -12,6 +12,7 @@ import abc
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -30,17 +31,34 @@ class SourceError(Exception):
 @dataclass(frozen=True)
 class Event:
     event_id: str
-    utc_time: str  # canonical "YYYY-MM-DD HH:MM:SS"
+    utc_time: str  # canonical "YYYY-MM-DD HH:MM:SS[.ffffff]" in UTC
     magnitude: float
+    # Rows archived before sub-second precision was supported are matched at
+    # whole-second granularity when a backfill CSV introduces a fraction.
+    legacy: bool = False
 
     def as_tuple(self) -> tuple[str, str, float]:
         return (self.event_id, self.utc_time, self.magnitude)
 
 
+_FRACTION_RE = re.compile(r"\.(\d+)")
+MAX_FRACTION_DIGITS = 6
+
+
 def canonical_time(value: str) -> str:
-    """Normalise a UTC issuance time to ``YYYY-MM-DD HH:MM:SS``."""
+    """Normalise an instant to canonical UTC ``YYYY-MM-DD HH:MM:SS[.ffffff]``.
+
+    Fractional seconds are preserved up to microsecond precision (six digits;
+    any further digits are truncated).  Whole-second values keep the original
+    ``YYYY-MM-DD HH:MM:SS`` shape, and any UTC offset is converted to UTC.
+    """
     text = str(value).strip()
-    if text.endswith("Z"):
+
+    def _limit_fraction(match: re.Match[str]) -> str:
+        return "." + match.group(1)[:MAX_FRACTION_DIGITS]
+
+    text = _FRACTION_RE.sub(_limit_fraction, text, count=1)
+    if text[-1:] in {"Z", "z"}:
         text = text[:-1] + "+00:00"
     try:
         parsed = dt.datetime.fromisoformat(text)
@@ -49,7 +67,20 @@ def canonical_time(value: str) -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     parsed = parsed.astimezone(UTC)
-    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+    result = parsed.strftime("%Y-%m-%d %H:%M:%S")
+    if parsed.microsecond:
+        result += f".{parsed.microsecond:06d}"
+    return result
+
+
+def utc_datetime(value: str) -> dt.datetime:
+    """Return a canonical time string as an aware UTC ``datetime``.
+
+    Two spellings of the same instant compare equal, which is what the
+    collector and backfill validation use instead of raw string comparison.
+    """
+    text = canonical_time(value)
+    return dt.datetime.fromisoformat(text).replace(tzinfo=UTC)
 
 
 def parse_day(value: str) -> dt.date:
@@ -107,7 +138,7 @@ class MockCatalogSource(CatalogSource):
                             magnitude=float(raw["magnitude"]),
                         )
                     )
-                events.sort(key=lambda e: (e.utc_time, e.event_id))
+                events.sort(key=lambda e: (utc_datetime(e.utc_time), e.event_id))
                 self._events = events
                 self._mtime = mtime
             return self._events
@@ -177,6 +208,7 @@ CREATE TABLE IF NOT EXISTS events (
     utc_time TEXT NOT NULL,
     magnitude REAL NOT NULL,
     source TEXT NOT NULL,
+    legacy INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, event_id),
     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
@@ -211,6 +243,21 @@ class Store:
     def init(self) -> None:
         with self._lock, self.connect() as conn:
             conn.executescript(SCHEMA)
+            # Databases created before sub-second support get the new column
+            # without losing existing (whole-second) rows.
+            columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(events)")
+            }
+            if "legacy" not in columns:
+                conn.execute(
+                    "ALTER TABLE events ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0"
+                )
+                # Everything stored before this upgrade came from the
+                # whole-second-only build.  Such rows keep serving the stored
+                # whole second, but a backfill may only adopt a CSV fraction
+                # after the operator explicitly confirms it.
+                conn.execute("UPDATE events SET legacy=1")
+            conn.commit()
 
     # -- runs ---------------------------------------------------------
 
@@ -257,6 +304,12 @@ class Store:
             ).fetchall()
 
     def events(self, run_id: int, day: str | None = None) -> list[sqlite3.Row]:
+        """Return archived events ordered by their real instant, then ID.
+
+        Canonical timestamps are ``YYYY-MM-DD HH:MM:SS[.ffffff]``, so a plain
+        text sort is chronological (whole seconds sort before fractions).
+        The secondary ``event_id`` key breaks ties within the same instant.
+        """
         with self.connect() as conn:
             if day is None:
                 return conn.execute(
@@ -303,6 +356,33 @@ class Store:
             (status, count, now, last_error, run_id, day),
         )
 
+    @staticmethod
+    def _insert_event(
+        conn: sqlite3.Connection,
+        run_id: int,
+        day: str,
+        event: Event,
+        source: str,
+        *,
+        conflict_message: str,
+    ) -> None:
+        try:
+            conn.execute(
+                "INSERT INTO events(run_id, day, event_id, utc_time, magnitude, source, legacy) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    day,
+                    event.event_id,
+                    event.utc_time,
+                    event.magnitude,
+                    source,
+                    int(event.legacy),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(conflict_message.format(event_id=event.event_id)) from exc
+
     def complete_days(
         self,
         run_id: int,
@@ -320,14 +400,14 @@ class Store:
                     for e in events:
                         if e.utc_time[:10] != day:
                             raise ValueError(f"事件 {e.event_id} 不在 {day}")
-                        try:
-                            conn.execute(
-                                "INSERT INTO events(run_id, day, event_id, utc_time, magnitude, source) "
-                                "VALUES (?,?,?,?,?,?)",
-                                (run_id, day, e.event_id, e.utc_time, e.magnitude, source),
-                            )
-                        except sqlite3.IntegrityError as exc:
-                            raise ValueError(f"事件编号冲突: {e.event_id}") from exc
+                        self._insert_event(
+                            conn,
+                            run_id,
+                            day,
+                            e,
+                            source,
+                            conflict_message="事件编号冲突: {event_id}",
+                        )
                     self._mark(conn, run_id, day, STATUS_COMPLETE)
             except Exception:
                 conn.rollback()
@@ -339,14 +419,14 @@ class Store:
         with self._lock, self.connect() as conn:
             try:
                 for e in events:
-                    try:
-                        conn.execute(
-                            "INSERT INTO events(run_id, day, event_id, utc_time, magnitude, source) "
-                            "VALUES (?,?,?,?,?,?)",
-                            (run_id, day, e.event_id, e.utc_time, e.magnitude, "api"),
-                        )
-                    except sqlite3.IntegrityError as exc:
-                        raise ValueError(f"事件编号冲突: {e.event_id}") from exc
+                    self._insert_event(
+                        conn,
+                        run_id,
+                        day,
+                        e,
+                        "api",
+                        conflict_message="事件编号冲突: {event_id}",
+                    )
                 self._mark(conn, run_id, day, STATUS_BLOCKED)
             except Exception:
                 conn.rollback()
@@ -363,14 +443,14 @@ class Store:
     ) -> None:
         conn.execute("DELETE FROM events WHERE run_id=? AND day=?", (run_id, day))
         for e in events:
-            try:
-                conn.execute(
-                    "INSERT INTO events(run_id, day, event_id, utc_time, magnitude, source) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (run_id, day, e.event_id, e.utc_time, e.magnitude, source),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError(f"事件编号已被其他日期使用: {e.event_id}") from exc
+            Store._insert_event(
+                conn,
+                run_id,
+                day,
+                e,
+                source,
+                conflict_message="事件编号已被其他日期使用: {event_id}",
+            )
 
     def backfill_day(
         self,
@@ -393,9 +473,9 @@ class Store:
             if row["status"] != STATUS_BLOCKED:
                 raise ValueError(f"{day} 不是待补档日期")
             existing = [
-                Event(r["event_id"], r["utc_time"], r["magnitude"])
+                Event(r["event_id"], r["utc_time"], r["magnitude"], bool(r["legacy"]))
                 for r in conn.execute(
-                    "SELECT event_id, utc_time, magnitude FROM events "
+                    "SELECT event_id, utc_time, magnitude, legacy FROM events "
                     "WHERE run_id=? AND day=? ORDER BY utc_time, event_id",
                     (run_id, day),
                 )

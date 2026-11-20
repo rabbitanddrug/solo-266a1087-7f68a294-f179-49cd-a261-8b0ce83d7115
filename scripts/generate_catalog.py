@@ -15,12 +15,25 @@ import argparse
 import datetime as dt
 import json
 import random
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from archive_app.catalog import canonical_time  # noqa: E402
 
 START = dt.date(2024, 3, 1)
 DENSE_DAY = dt.date(2024, 3, 12)
 EXACT_PAGE_DAY = dt.date(2024, 3, 21)
 QUIET = {dt.date(2024, 3, 4), dt.date(2024, 3, 5), dt.date(2024, 3, 6)}
+
+
+def _stamp(value: dt.datetime) -> str:
+    """Render a UTC instant with up to six fractional digits (Z suffix)."""
+    text = value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    if value.microsecond:
+        text += f".{value.microsecond:06d}"
+    return text + "Z"
 
 
 def main() -> None:
@@ -44,17 +57,18 @@ def main() -> None:
         for _ in range(count):
             serial += 1
             second = rng.randrange(0, 24 * 3600)
+            micro = rng.choice([0, 0, 0, rng.randrange(1, 1_000_000)])
             stamp = dt.datetime.combine(day, dt.time(), tzinfo=dt.timezone.utc) + dt.timedelta(
-                seconds=second
+                seconds=second, microseconds=micro
             )
             events.append(
                 {
                     "id": f"LG{serial:05d}",
-                    "time": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "time": _stamp(stamp),
                     "magnitude": round(rng.uniform(0.4, 5.6), 1),
                 }
             )
-    events.sort(key=lambda e: (e["time"], e["id"]))
+    events.sort(key=lambda e: (canonical_time(e["time"]), e["id"]))
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(

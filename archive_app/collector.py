@@ -25,6 +25,7 @@ from .catalog import (
     Event,
     SourceError,
     Store,
+    utc_datetime,
 )
 
 
@@ -117,9 +118,10 @@ def _walk(
             _walk(store, source, run_id, days[middle:], summary)
         return
 
-    # Fewer than a full page: the whole range is exhausted.
+    # Fewer than a full page: the whole range is exhausted.  Keep the upstream
+    # order by real instant (then event ID) in every day and across the run.
     by_day: dict[str, list[Event]] = {day.isoformat(): [] for day in days}
-    for event in events:
+    for event in sorted(events, key=lambda e: (utc_datetime(e.utc_time), e.event_id)):
         by_day[event.utc_time[:10]].append(event)
     try:
         store.complete_days(run_id, by_day)

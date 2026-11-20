@@ -108,6 +108,14 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: upp
 .err { color: var(--bad); font-size: 12px; }
 .upload { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .upload button { padding: 6px 10px; font-size: 13px; }
+.upload .confirm {
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  max-width: 320px;
+}
+.upload .confirm input { margin: 0; }
 .flashes { margin-bottom: 16px; display: grid; gap: 8px; }
 .flash {
   padding: 10px 12px;
